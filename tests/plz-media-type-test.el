@@ -64,7 +64,12 @@ If running httpbin locally, set to \"http://localhost\".")
     (cl-loop for i upto times ;; 10 seconds
              while (equal 'run (process-status process))
              ;; TODO: sleep-for or sit-for?
-             do (sleep-for seconds))))
+             do (sleep-for seconds))
+    ;; The callbacks run on a timer after the process has exited, and
+    ;; the process buffer is killed once they are done.
+    (cl-loop repeat 100 ;; 1 second
+             while (buffer-live-p (process-buffer process))
+             do (sleep-for 0.01))))
 
 
 (cl-defmacro plz-deftest (name () &body docstring-keys-and-body)
