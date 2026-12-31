@@ -125,6 +125,38 @@ response will not be decoded.")
       (decode-coding-string string coding-system)
     string))
 
+(defvar-local plz-media-type--undecoded ""
+  "Bytes of an incomplete character at the end of the last chunk.")
+
+(defun plz-media-type-decode-chunk (media-type string)
+  "Decode STRING, the next chunk of a response, according to MEDIA-TYPE.
+
+Chunks can end in the middle of a multibyte character.  The bytes
+of such an incomplete character are kept in the current buffer,
+which should be the process buffer, and are decoded together with
+the next chunk.  Bytes still incomplete at the end of the response
+are inserted into the buffer before `plz-media-type-then' runs.
+
+If the coding system of MEDIA-TYPE is nil, return STRING as is."
+  (if (null (plz-media-type-coding-system media-type))
+      string
+    (let* ((decoded (plz-media-type-decode-coding-string
+                     media-type (concat plz-media-type--undecoded string)))
+           ;; Bytes that could not be decoded are left as raw bytes.  An
+           ;; incomplete UTF-8 character has at most 3 of them.
+           (end (string-match "[\x3fff80-\x3fffff]\\{1,3\\}\\'" decoded)))
+      (setq plz-media-type--undecoded (if end (substring decoded end) ""))
+      (substring decoded 0 end))))
+
+(cl-defmethod plz-media-type-then :before ((_ plz-media-type) _response)
+  "Insert the bytes of a character that was never completed.
+This way a truncated response is not mistaken for a complete one."
+  (unless (string-empty-p plz-media-type--undecoded)
+    (save-excursion
+      (goto-char (point-max))
+      (insert plz-media-type--undecoded))
+    (setq plz-media-type--undecoded "")))
+
 (defun plz-media-type-name (media-type)
   "Return the name of the MEDIA-TYPE as a string."
   (with-slots (type subtype) media-type
@@ -317,7 +349,7 @@ body.  It is used as the default media type processor.")
   (ignore media-type)
   (save-excursion
     (goto-char (process-mark process))
-    (insert (plz-media-type-decode-coding-string media-type (plz-response-body chunk)))
+    (insert (plz-media-type-decode-chunk media-type (plz-response-body chunk)))
     (set-marker (process-mark process) (point))))
 
 ;; Content Type: application/json
