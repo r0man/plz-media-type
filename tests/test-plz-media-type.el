@@ -146,6 +146,81 @@
   (let ((media-type (plz-media-type--parse "text/html")))
     (should (equal 'text/html (plz-media-type-symbol media-type)))))
 
+(defun test-plz-media-type--process-chunks (content-type media-type chunks)
+  "Process CHUNKS as the body of a CONTENT-TYPE response with MEDIA-TYPE.
+Return the response body, and the unprocessed buffer content."
+  (with-temp-buffer
+    (let ((process (make-pipe-process :name "plz-media-type-test"
+                                      :buffer (current-buffer)
+                                      :noquery t)))
+      (unwind-protect
+          (progn
+            (dolist (chunk (cons (format "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n\r\n"
+                                         content-type)
+                                 chunks))
+              (plz-media-type-process-filter process `((t . ,media-type)) chunk))
+            ;; Like plz, narrow to the body before calling THEN.
+            (goto-char (point-min))
+            (re-search-forward "\r\n\r\n")
+            (narrow-to-region (point) (point-max))
+            (let ((response (plz-media-type-then plz-media-type--current
+                                                 plz-media-type--response)))
+              (list (plz-response-body response)
+                    (buffer-substring (point) (point-max)))))
+        (delete-process process)))))
+
+(ert-deftest test-plz-media-type-process:split-characters ()
+  (let* ((text "a é € 🙂 z")
+         (json (format "{\"text\":\"%s\"}" text))
+         (object `((text . ,text))))
+    (pcase-dolist (`(,content-type ,make ,body ,expected ,expected-objects)
+                   `(("application/json"
+                      ,(lambda (_) (plz-media-type:application/json))
+                      ,json ,object nil)
+                     ("application/json"
+                      ,(lambda (handler)
+                         (plz-media-type:application/json-array :handler handler))
+                      ,(format "[%s]" json) nil (,object))
+                     ("application/x-ndjson"
+                      ,(lambda (handler)
+                         (plz-media-type:application/x-ndjson :handler handler))
+                      ,(concat json "\n") nil (,object))))
+      (let ((bytes (encode-coding-string body 'utf-8)))
+        (cl-loop for size from 1 to (length bytes) do
+                 (let* ((objects)
+                        (result (test-plz-media-type--process-chunks
+                                 content-type
+                                 (funcall make (lambda (object) (push object objects)))
+                                 (seq-partition bytes size))))
+                   (should (equal expected (car result)))
+                   ;; Objects are passed to the handler on timers.
+                   (when expected-objects
+                     (with-timeout (1)
+                       (while (null objects) (sleep-for 0.01))))
+                   (should (equal expected-objects objects))))))))
+
+(ert-deftest test-plz-media-type-process:incomplete-character ()
+  ;; The bytes of a character that is never completed are not dropped.
+  (should (equal (string-to-multibyte "a\342\202")
+                 (car (test-plz-media-type--process-chunks
+                       "text/plain; charset=utf-8"
+                       (plz-media-type:application/octet-stream)
+                       '("a\342" "\202")))))
+  (should (equal (string-to-multibyte "\342\202")
+                 (string-trim
+                  (cadr (test-plz-media-type--process-chunks
+                         "application/x-ndjson"
+                         (plz-media-type:application/x-ndjson :handler #'ignore)
+                         '("{}\n\342\202")))))))
+
+(ert-deftest test-plz-media-type-process:binary ()
+  ;; Without a coding system the bytes are not decoded.
+  (should (equal (string-to-multibyte "a\342\202\254")
+                 (car (test-plz-media-type--process-chunks
+                       "application/octet-stream"
+                       (plz-media-type:application/octet-stream)
+                       '("a\342\202" "\254"))))))
+
 (ert-deftest test-plz-media-type-request:application/octet-stream:stream ()
   (plz-media-type-test-with-mock-response (plz-media-type-test-response "text/event-stream/openai-hello.txt")
     (let* ((else) (finally) (then)
